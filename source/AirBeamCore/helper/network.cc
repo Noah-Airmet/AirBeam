@@ -123,6 +123,11 @@ ErrCode UDPServer::Bind() {
   // so routers/switches prioritize them over bulk traffic
   int tos = 0xB8;
   setsockopt(sockfd_, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+  // On Apple platforms the Wi-Fi queue (WMM class) comes from the socket's
+  // service type, not IP_TOS; without this the packets ride best-effort, or
+  // background if the socket was opened while the driver host was demoted.
+  int svc = NET_SERVICE_TYPE_AV;
+  setsockopt(sockfd_, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, sizeof(svc));
 
   char ip[INET_ADDRSTRLEN];
   inet_ntop(AF_INET, &local_addr.sin_addr, ip, sizeof(ip));

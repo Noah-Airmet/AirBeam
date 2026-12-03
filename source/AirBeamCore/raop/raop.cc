@@ -24,8 +24,8 @@ void airbeam_log(const char* fmt, ...) {
   gettimeofday(&tv, nullptr);
   struct tm tm;
   localtime_r(&tv.tv_sec, &tm);
-  fprintf(f, "%02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec,
-          (int)(tv.tv_usec / 1000));
+  fprintf(f, "%02d-%02d %02d:%02d:%02d.%03d ", tm.tm_mon + 1, tm.tm_mday,
+          tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
   va_list args;
   va_start(args, fmt);
   vfprintf(f, fmt, args);
@@ -116,9 +116,10 @@ void Raop::AcceptFrame() {
   uint64_t frames_since_start = head - first;
   if (frames_since_start > 0 &&
       frames_since_start % (kSampleRate44100 * 30) < kPCMChunkLength) {
-    airbeam_log("STATS: sent=%u late=%u(>2ms) max_late=%.1fms "
+    airbeam_log("STATS: sent=%u audio=%u late=%u(>2ms) max_late=%.1fms "
                "retransmit=%u send_fail=%u crackles=%u",
-               diag_.frames_sent, diag_.late_count, diag_.max_late_ms,
+               diag_.frames_sent, diag_.audio_frames, diag_.late_count,
+               diag_.max_late_ms,
                diag_.retransmit_count, diag_.send_failures,
                diag_.crackle_count);
     diag_ = {};

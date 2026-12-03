@@ -30,6 +30,7 @@
 #include "aspl/Device.hpp"
 #include "aspl/IORequestHandler.hpp"
 #include "aspl/Plugin.hpp"
+#include "aspl/Tracer.hpp"
 #include "helper/logger.h"
 #include "macos/bonjour_browse.h"
 #include "macos/volume_observer.h"
@@ -46,8 +47,8 @@ void airbeam_log(const char* fmt, ...) {
   gettimeofday(&tv, nullptr);
   struct tm tm;
   localtime_r(&tv.tv_sec, &tm);
-  fprintf(f, "%02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec,
-          (int)(tv.tv_usec / 1000));
+  fprintf(f, "%02d-%02d %02d:%02d:%02d.%03d ", tm.tm_mon + 1, tm.tm_mday,
+          tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
   va_list args;
   va_start(args, fmt);
   vfprintf(f, fmt, args);
@@ -89,9 +90,8 @@ class RaopHandler : public aspl::ControlRequestHandler,
     if (!connected_) {
       // Don't queue audio while disconnected, but note real (non-silent)
       // audio so we know to reconnect.
-      const uint8_t* b = reinterpret_cast<const uint8_t*>(buff);
-      for (UInt32 i = 0; i < buffBytesSize; ++i) {
-        if (b[i] != 0) { wants_audio_ = true; break; }
+      if (!IsSilent(reinterpret_cast<const uint8_t*>(buff), buffBytesSize)) {
+        wants_audio_ = true;
       }
       return;
     }
@@ -119,6 +119,13 @@ class RaopHandler : public aspl::ControlRequestHandler,
   aspl::Device& device_;
 
   std::unique_ptr<std::thread> consumer_thread_;
+
+  static bool IsSilent(const uint8_t* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      if (b[i] != 0) return false;
+    }
+    return true;
+  }
 
   std::shared_ptr<Raop> Current() {
     std::lock_guard<std::mutex> lock(raop_mutex_);
@@ -160,20 +167,24 @@ class RaopHandler : public aspl::ControlRequestHandler,
     }
 
     consumer_thread_ = std::make_unique<std::thread>([this]() {
-      // Real-time constraint: declare 2ms of CPU needed within a 4ms window,
-      // every 8ms period. The FIFO read blocks off-CPU (doesn't count).
+      // Real-time: one packet every ~8 ms, a fraction of a millisecond of
+      // work each time. (64-bit math: 352e9 overflows 32 bits, and the kernel
+      // rejects the resulting sub-50 us computation, leaving the thread
+      // timeshare.)
       mach_timebase_info_data_t timebase;
       mach_timebase_info(&timebase);
-      uint32_t chunk_ns = 352 * 1'000'000'000U / SampleRate;  // ~8ms
-      uint32_t chunk_abs = chunk_ns * timebase.denom / timebase.numer;
+      uint64_t chunk_ns = 352ULL * 1'000'000'000ULL / SampleRate;  // ~8 ms
+      uint64_t chunk_abs = chunk_ns * timebase.denom / timebase.numer;
       thread_time_constraint_policy_data_t policy;
-      policy.period = chunk_abs;
-      policy.computation = chunk_abs / 4;
-      policy.constraint = chunk_abs / 2;
+      policy.period = static_cast<uint32_t>(chunk_abs);
+      policy.computation = static_cast<uint32_t>(chunk_abs / 16);  // ~0.5 ms
+      policy.constraint = static_cast<uint32_t>(chunk_abs / 4);    // ~2 ms
       policy.preemptible = 1;
-      thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
-                        reinterpret_cast<thread_policy_t>(&policy),
-                        THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+      kern_return_t kr = thread_policy_set(
+          mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+          reinterpret_cast<thread_policy_t>(&policy),
+          THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+      if (kr != KERN_SUCCESS) airbeam_log("RT POLICY FAILED: kr=%d", kr);
 
       // Anything beyond this much queued audio is dropped, so latency can't
       // creep up after a stall.
@@ -218,6 +229,14 @@ class RaopHandler : public aspl::ControlRequestHandler,
         size_t got = 0;
         if (active) {
           got = fifo_.Read(chunk.data_, want, std::chrono::milliseconds(1));
+          // While silence is flowing (a client holding the device open, or a
+          // pause), skip queued silent chunks down to the cushion, so clock
+          // drift between CoreAudio and this sender never becomes latency on
+          // the next sound. Only chunks checked to be silent are dropped.
+          while (got == want && fifo_.Size() > kCushionBytes &&
+                 IsSilent(chunk.data_, want)) {
+            got = fifo_.Read(chunk.data_, want, std::chrono::milliseconds(1));
+          }
           if (got < want) active = false;  // underrun: back to silence
         }
         if (got < want) memset(chunk.data_ + got, 0, want - got);
@@ -231,6 +250,7 @@ class RaopHandler : public aspl::ControlRequestHandler,
                      std::chrono::milliseconds(1));
         }
 
+        if (!IsSilent(chunk.data_, want)) raop->NoteAudio();
         PCMCodec::Encode(chunk, encoded);
         encoded.len_ = chunk.len_;
 
@@ -277,7 +297,8 @@ class DriverHelper {
 
  public:
   DriverHelper()
-      : context_(std::make_shared<aspl::Context>()),
+      : context_(std::make_shared<aspl::Context>(
+            std::make_shared<aspl::Tracer>(aspl::Tracer::Mode::Noop))),
         plugin_(std::make_shared<aspl::Plugin>(context_)),
         driver_(std::make_shared<aspl::Driver>(context_, plugin_)),
         devices_mapping_() {

@@ -68,6 +68,7 @@ class Raop {
   // Diagnostic counters (reset every 30s, logged as summary)
   struct DiagStats {
     uint32_t frames_sent = 0;
+    uint32_t audio_frames = 0;  // packets that carried non-silent audio
     uint32_t late_count = 0;
     double max_late_ms = 0;
     uint32_t retransmit_count = 0;
@@ -93,6 +94,8 @@ class Raop {
   void AcceptFrame();
   void PrepareChunk(const RtpAudioPacketChunk& chunk);
   void SendPreparedChunk();
+  // Counts a packet as real audio in the 30 s STATS line.
+  void NoteAudio() { diag_.audio_frames++; }
   void SetVolume(uint8_t volume);
   // Ends the session's background threads (they exit within ~5 s).
   void Stop();
